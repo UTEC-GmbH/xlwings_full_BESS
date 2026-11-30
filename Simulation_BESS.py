@@ -36,8 +36,6 @@ SIMULATION_PARAM_ALIASES: dict[str, str] = {
     "Netzanschluss - Bezug": "netzanschluss_bezug",
     "Netzanschluss - Einspeisen": "netzanschluss_einspeisen",
     "Vergütung - System": "system",
-    "Vergütung - Mindestmarge A": "marge",
-    "Vergütung - Mindestmarge B": "marge_2",
     "Strompreis - Netzentgelte": "netzent",
     # Optionale Parameter für die Kapazitätsoptimierung (Sizing):
     "Wirtschaftlichkeit - Invest A": "capex_pro_kwh",
@@ -45,6 +43,10 @@ SIMULATION_PARAM_ALIASES: dict[str, str] = {
     "Wirtschaftlichkeit - Betrachtungszeitraum": "betrachtungszeitraum",
     "Wirtschaftlichkeit - kalk. Zins": "kalk_zins",
     "Wirtschaftlichkeit - Max Kapazität": "max_kapazitaet",
+    "Wirtschaftlichkeit - Wartung": "wartung_proz",
+    "Wirtschaftlichkeit - Änderung Wartung": "wartung_aenderung",
+    "Wirtschaftlichkeit - Änderung Strompreis": "strompreis_aenderung",
+    "Wirtschaftlichkeit - Degradation Batterie": "degradation_batterie",
 }
 
 
@@ -67,15 +69,17 @@ class SimulationParams:
     wandlungseffizienz: float
     selbstentladung: float
     standby: float
-    marge: float = 0.0
     timestep_hours: float = 1.0
     kapazitaet_2: float = 0.0
-    marge_2: float = -1.0
     capex_pro_kwh: float = 400.0
     betrachtungszeitraum: float = 15.0
     kalk_zins: float = 4.0
     capex_pro_kwh_2: float = 400.0
     max_kapazitaet: float = 5000.0
+    wartung_proz: float = 0.0
+    wartung_aenderung: float = 0.0
+    strompreis_aenderung: float = 0.0
+    degradation_batterie: float = 0.0
 
     @staticmethod
     def to_dec(v: float) -> float:
@@ -109,7 +113,6 @@ class SimulationParams:
     def __post_init__(self) -> None:
         """Initialisiert die abgeleiteten Parameter nach der Instanziierung."""
         self.netzent = float(self.netzent or 0.0)
-        self.marge = float(self.marge or 0.0)
 
         self.ladeeff: float = self.to_dec(self.ladeeffizienz)
         self.entladeeff: float = self.to_dec(self.entladeeffizienz)
@@ -185,7 +188,6 @@ class SimulationConfig:
     is_mispel: bool
     is_dc_kopplung: bool
     netzentgelt: float
-    marge: float
     kapazitaet_max: float
     kapazitaet_min: float
     ladeleistung_pv_max: float
@@ -214,7 +216,6 @@ def create_simulation_config(params: SimulationParams) -> SimulationConfig:
         is_mispel=is_mispel,
         is_dc_kopplung=is_dc_kopplung,
         netzentgelt=params.netzent,
-        marge=max(params.marge, 0.0),
         kapazitaet_max=params.ladestand_max_kwh,
         kapazitaet_min=params.ladestand_min_kwh,
         ladeleistung_pv_max=params.ladeleistung_pv_kw,
@@ -480,14 +481,13 @@ def solve_window_highs(
         ub[i_b_charge] = 1.0
 
     # Zielfunktion (Maximierung des Gewinns in EUR)
-    m_pen = 0.5 * config.marge
     cost[i_pv2grid] = vg_pos * 0.01
-    cost[i_batpv2grid] = (verguetung - m_pen) * 0.01
-    cost[i_batgrid2grid] = (boersenpreis - m_pen) * 0.01
+    cost[i_batpv2grid] = verguetung * 0.01
+    cost[i_batgrid2grid] = boersenpreis * 0.01
     cost[i_pv2load] = strompreis * 0.01
-    cost[i_batpv2load] = (strompreis - m_pen) * 0.01
-    cost[i_batgrid2load] = (strompreis - config.netzentgelt - m_pen) * 0.01
-    cost[i_grid2bat] = -(boersenpreis + m_pen) * 0.01
+    cost[i_batpv2load] = strompreis * 0.01
+    cost[i_batgrid2load] = (strompreis - config.netzentgelt) * 0.01
+    cost[i_grid2bat] = -boersenpreis * 0.01
     cost[i_emerg2bat] = (
         -(np.maximum(boersenpreis, 0.0) + config.netzentgelt + 500.0) * 0.01
     )
@@ -754,21 +754,59 @@ def solve_window_highs(
     }
 
 
-def calculate_annuity_per_kwh(params: SimulationParams, n_steps: int) -> float:
-    """Berechnet die auf die Zeitreihenlänge skalierte Kostenannuität in EUR/kWh."""
-    capex = max(params.capex_pro_kwh_2, 0.0)
-    years = max(params.betrachtungszeitraum, 1.0)
-    z = params.to_dec(params.kalk_zins)
-
+def _annuity_factor(z: float, years: float) -> float:
+    """Berechnet den klassischen Annuitätenfaktor (Wiedergewinnungsfaktor)."""
     if z > ANNUITY_ZERO_RATE_THRESHOLD:
         q = 1.0 + z
-        annuity_factor = (z * (q**years)) / ((q**years) - 1.0)
-    else:
-        annuity_factor = 1.0 / years
+        return (z * (q**years)) / ((q**years) - 1.0)
+    return 1.0 / years
 
-    annual_cost_per_kwh = capex * annuity_factor
+
+def calculate_dynamic_annuity_factor(rate: float, params: SimulationParams) -> float:
+    """Berechnet den Annuitätenfaktor für jährlich um ``rate`` veränderliche Zahlungen.
+
+    Investition erfolgt in Jahr 0; das erste Betriebsjahr ist Jahr 1 mit ``(1 + rate)^1``.
+    """
+    years = max(params.betrachtungszeitraum, 1.0)
+    z = params.to_dec(params.kalk_zins)
+    ann_factor = _annuity_factor(z, years)
+
+    if abs(rate) <= ANNUITY_ZERO_RATE_THRESHOLD:
+        return 1.0
+
+    k = (1.0 + rate) / (1.0 + z)
+    if abs(k - 1.0) <= ANNUITY_ZERO_RATE_THRESHOLD:
+        pv_factor = years
+    else:
+        pv_factor = k * ((k**years) - 1.0) / (k - 1.0)
+    return ann_factor * pv_factor
+
+
+def calculate_annuity(
+    invest_eur: float, params: SimulationParams, n_steps: int
+) -> float:
+    """Berechnet die auf die Zeitreihenlänge skalierte Kostenannuität (Invest + Wartung) in EUR."""
+    capex = max(invest_eur, 0.0)
+    years = max(params.betrachtungszeitraum, 1.0)
+    z = params.to_dec(params.kalk_zins)
+    inv_factor = _annuity_factor(z, years)
+
+    wartung_rate = params.to_dec(params.wartung_proz)
+    wartung_change = params.to_dec(params.wartung_aenderung)
+    wartung_factor = (
+        wartung_rate * calculate_dynamic_annuity_factor(wartung_change, params)
+        if wartung_rate > 0.0
+        else 0.0
+    )
+
+    annual_cost = capex * (inv_factor + wartung_factor)
     period_years = (n_steps * params.timestep_hours) / 8760.0
-    return annual_cost_per_kwh * period_years
+    return annual_cost * period_years
+
+
+def calculate_annuity_per_kwh(params: SimulationParams, n_steps: int) -> float:
+    """Berechnet die auf die Zeitreihenlänge skalierte Kostenannuität in EUR/kWh."""
+    return calculate_annuity(max(params.capex_pro_kwh_2, 0.0), params, n_steps)
 
 
 def solve_optimal_capacity_highs(
@@ -776,9 +814,14 @@ def solve_optimal_capacity_highs(
     df: pd.DataFrame,
     *,
     mip_rel_gap: float = 0.005,
+    invest_curve: list[tuple[float, float]] | None = None,
 ) -> tuple[float, float]:
     """Wirtschaftlich optimale Batteriekapazität (kWh) und den Nettogewinn
     nach Abzug der Speicher-Annuität (EUR) in einem einzigen MILP-Durchlauf.
+
+    Wenn ``invest_curve`` (Liste aus ``(Kapazität_kWh, Investkosten_EUR)``)
+    übergeben wird, wird die Annuität stückweise linear (PWL mit SOS2-Binaries)
+    abgebildet; andernfalls linear über ``params.capex_pro_kwh_2``.
     """
     pv_dc, pv_ac, wr_eff, boersenpreis, verguetung, strombedarf, strompreis = (
         extract_timeseries_data(df)
@@ -803,9 +846,16 @@ def solve_optimal_capacity_highs(
     highs_solver.silent()
     highs_solver.setOptionValue("mip_rel_gap", mip_rel_gap)
 
+    use_pwl = invest_curve is not None and len(invest_curve) >= 2
+    n_pwl_pts = len(invest_curve) if use_pwl and invest_curve is not None else 0
+    n_pwl_segs = max(n_pwl_pts - 1, 0)
+
     n_blocks = 16
-    num_vars = n_blocks * n_timesteps + 1
+    base_vars = n_blocks * n_timesteps + 1
+    num_vars = base_vars + n_pwl_pts + n_pwl_segs
     i_cap = n_blocks * n_timesteps
+    i_lam = np.arange(base_vars, base_vars + n_pwl_pts, dtype=np.int32)
+    i_seg = np.arange(base_vars + n_pwl_pts, num_vars, dtype=np.int32)
 
     def idx(block: int) -> np.ndarray:
         return np.arange(block * n_timesteps, (block + 1) * n_timesteps, dtype=np.int32)
@@ -848,24 +898,30 @@ def solve_optimal_capacity_highs(
     vg_pos = np.where(verguetung > 0.0, verguetung, 0.0)
     ub[i_pv2grid] = np.where(verguetung > 0.0, grid_einsp_max, 0.0)
 
-    sizing_marge = (
-        params.marge_2
-        if not pd.isna(params.marge_2) and params.marge_2 >= 0.0
-        else config.marge
-    )
-    m_pen = 0.5 * max(sizing_marge, 0.0)
-    cost[i_pv2grid] = vg_pos * 0.01
-    cost[i_batpv2grid] = (verguetung - m_pen) * 0.01
-    cost[i_batgrid2grid] = (boersenpreis - m_pen) * 0.01
-    cost[i_pv2load] = strompreis * 0.01
-    cost[i_batpv2load] = (strompreis - m_pen) * 0.01
-    cost[i_batgrid2load] = (strompreis - config.netzentgelt - m_pen) * 0.01
-    cost[i_grid2bat] = -(boersenpreis + m_pen) * 0.01
+    r_strom = params.to_dec(params.strompreis_aenderung)
+    r_deg = params.to_dec(params.degradation_batterie)
+    pv_rev_factor = calculate_dynamic_annuity_factor(r_strom, params)
+    bat_rev_factor = calculate_dynamic_annuity_factor(r_strom - r_deg, params)
+
+    cost[i_pv2grid] = vg_pos * 0.01 * pv_rev_factor
+    cost[i_batpv2grid] = verguetung * 0.01 * bat_rev_factor
+    cost[i_batgrid2grid] = boersenpreis * 0.01 * bat_rev_factor
+    cost[i_pv2load] = strompreis * 0.01 * pv_rev_factor
+    cost[i_batpv2load] = strompreis * 0.01 * bat_rev_factor
+    cost[i_batgrid2load] = (strompreis - config.netzentgelt) * 0.01 * bat_rev_factor
+    cost[i_grid2bat] = -boersenpreis * 0.01 * pv_rev_factor
     cost[i_emerg2bat] = (
         -(np.maximum(boersenpreis, 0.0) + config.netzentgelt + 500.0) * 0.01
     )
     cost[i_stby_slack] = -1e4
-    cost[i_cap] = -calculate_annuity_per_kwh(params, n_timesteps)
+    if use_pwl and invest_curve is not None:
+        ub[i_lam] = 1.0
+        ub[i_seg] = 1.0
+        ub[i_cap] = min(k_max, max(pt[0] for pt in invest_curve))
+        for k_idx, (_, inv_eur) in enumerate(invest_curve):
+            cost[i_lam[k_idx]] = -calculate_annuity(inv_eur, params, n_timesteps)
+    else:
+        cost[i_cap] = -calculate_annuity_per_kwh(params, n_timesteps)
 
     rows: list[np.ndarray] = []
     cols: list[np.ndarray] = []
@@ -1055,6 +1111,40 @@ def solve_optimal_capacity_highs(
     row_ub.append(np.zeros(n_timesteps, dtype=np.float64))
     r_count += n_timesteps
 
+    # 8. Stückweise lineare Investitionskosten (SOS2 via Intervall-Binärvariablen)
+    if use_pwl and invest_curve is not None:
+        cap_pts = np.array([pt[0] for pt in invest_curve], dtype=np.float64)
+
+        def add_scalar_row(
+            var_terms: list[tuple[int, float]], lhs_val: float, rhs_val: float
+        ) -> None:
+            nonlocal r_count
+            c_arr = np.array([c for c, _ in var_terms], dtype=np.int32)
+            v_arr = np.array([v for _, v in var_terms], dtype=np.float64)
+            rows.append(np.full(len(var_terms), r_count, dtype=np.int32))
+            cols.append(c_arr)
+            vals.append(v_arr)
+            row_lb.append(np.array([lhs_val], dtype=np.float64))
+            row_ub.append(np.array([rhs_val], dtype=np.float64))
+            r_count += 1
+
+        # sum(lambda_k) = 1
+        add_scalar_row([(int(i_lam[k]), 1.0) for k in range(n_pwl_pts)], 1.0, 1.0)
+        # sum(C_k * lambda_k) - C = 0
+        cap_terms = [(int(i_lam[k]), float(cap_pts[k])) for k in range(n_pwl_pts)]
+        cap_terms.append((i_cap, -1.0))
+        add_scalar_row(cap_terms, 0.0, 0.0)
+        # sum(z_j) = 1
+        add_scalar_row([(int(i_seg[j]), 1.0) for j in range(n_pwl_segs)], 1.0, 1.0)
+        # lambda_k <= z_{k-1} + z_k
+        for k in range(n_pwl_pts):
+            adj_terms: list[tuple[int, float]] = [(int(i_lam[k]), 1.0)]
+            if k > 0:
+                adj_terms.append((int(i_seg[k - 1]), -1.0))
+            if k < n_pwl_segs:
+                adj_terms.append((int(i_seg[k]), -1.0))
+            add_scalar_row(adj_terms, -inf, 0.0)
+
     highs_solver.addCols(
         num_vars,
         cost,
@@ -1067,9 +1157,12 @@ def solve_optimal_capacity_highs(
     )
     highs_solver.changeObjectiveSense(highspy.ObjSense.kMaximize)
 
-    if np.any(need_binary):
+    if np.any(need_binary) or use_pwl:
         integrality = np.full(num_vars, highspy.HighsVarType.kContinuous)
-        integrality[i_b_charge[need_binary]] = highspy.HighsVarType.kInteger
+        if np.any(need_binary):
+            integrality[i_b_charge[need_binary]] = highspy.HighsVarType.kInteger
+        if use_pwl:
+            integrality[i_seg] = highspy.HighsVarType.kInteger
         highs_solver.changeColsIntegrality(
             num_vars, np.arange(num_vars, dtype=np.int32), integrality
         )
@@ -1325,7 +1418,6 @@ def append_capacity_scenario_b(
     params: SimulationParams,
     ts_data: pd.DataFrame,
     capacity: float,
-    marge: float | None = None,
     *,
     rolling_horizon: bool = True,
     use_milp: bool = True,
@@ -1333,8 +1425,6 @@ def append_capacity_scenario_b(
     """Führt Kapazitätsszenario B aus und hängt dessen Ergebnisspalten rechts an."""
     scenario_params = copy(params)
     scenario_params.set_capacity(capacity)
-    if marge is not None:
-        scenario_params.marge = float(marge)
 
     res = cast(
         "np.ndarray",
@@ -1398,16 +1488,12 @@ def _write_simulation_to_sheet(
         simulate_core_highs(params, ts_data, rolling_horizon=True, use_milp=True),
     )
 
-    marge_2: float | None = (
-        None if pd.isna(params.marge_2) or params.marge_2 < 0 else params.marge_2
-    )
     if params.kapazitaet_2 > 0:
         result_df = append_capacity_scenario_b(
             result_df,
             params,
             ts_data,
             params.kapazitaet_2,
-            marge_2,
             rolling_horizon=True,
             use_milp=True,
         )
@@ -1462,9 +1548,59 @@ def run_simulation() -> None:
     app.status_bar = f"HiGHS-Simulation fertig in {elapsed:.2f} s."
 
 
+def sample_investment_curve_from_excel(
+    book: xw.Book, max_capacity: float, n_points: int = 21
+) -> list[tuple[float, float]] | None:
+    """Wertet die Excel-Formel in ``_InvBatB`` (€/kWh) auf Blatt ``Eingabe`` über
+    ``n_points`` Stützstellen von 0 bis ``max_capacity`` aus und rechnet sie
+    in Gesamtinvestitionskosten (EUR) um.
+
+    Gibt ``None`` zurück, wenn ``_InvBatB`` oder ``_Kapazität_B`` nicht
+    vorhanden sind. Bei Kapazität 0 kWh werden 0 EUR Investitionskosten angesetzt.
+    """
+    try:
+        sheet_ein = book.sheets["Eingabe"]
+        cap_range = sheet_ein.range("_Kapazität_B")
+        inv_range = sheet_ein.range("_InvBatB")
+    except Exception:  # noqa: BLE001
+        return None
+
+    k_max = max(float(max_capacity), 1.0)
+    # Dichtere Stützstellen bei kleineren Kapazitäten für bessere Genauigkeit
+    cap_grid = (np.linspace(0.0, 1.0, max(n_points, 2)) ** 1.5) * k_max
+
+    app = book.app
+    orig_cap = cap_range.value
+    orig_screen_updating = app.screen_updating
+    curve: list[tuple[float, float]] = [(0.0, 0.0)]
+
+    app.screen_updating = False
+    try:
+        for cap_val in cap_grid[1:]:
+            c = round(float(cap_val), 3)
+            cap_range.value = c
+            if str(app.calculation).lower().endswith("manual"):
+                app.calculate()
+            inv_val = inv_range.value
+            if not isinstance(inv_val, (int, float)) or pd.isna(inv_val):
+                err_msg = (
+                    f"Ungültiger Wert in '_InvBatB' bei Kapazität {c} kWh: {inv_val!r}"
+                )
+                raise ValueError(err_msg)
+            curve.append((c, c * max(float(inv_val), 0.0)))
+    finally:
+        with contextlib.suppress(Exception):
+            cap_range.value = orig_cap
+            if str(app.calculation).lower().endswith("manual"):
+                app.calculate()
+        app.screen_updating = orig_screen_updating
+
+    return curve
+
+
 def run_capacity_optimization() -> None:
     """Excel-Button 2: Bestimmt die wirtschaftlich optimale Batteriekapazität (kWh),
-    trägt sie optional in _Kapazitaet_B ein und rechnet sie direkt als Szenario B mit.
+    trägt sie in _Kapazität_B ein und rechnet sie direkt als Szenario B mit.
     """
     start_time = time.perf_counter()
     book = xw.Book.caller()
@@ -1484,25 +1620,37 @@ def run_capacity_optimization() -> None:
 
     ts_data = prepare_timeseries_data(df_daten)
     params = simulation_params_from_dataframe(df_parameter)
+    invest_curve = sample_investment_curve_from_excel(book, params.max_kapazitaet)
 
-    opt_cap, _ = solve_optimal_capacity_highs(params, ts_data)
+    opt_cap, _ = solve_optimal_capacity_highs(
+        params, ts_data, invest_curve=invest_curve
+    )
     opt_cap_rounded = round(opt_cap, 1)
 
-    with contextlib.suppress(Exception):
-        sheet_ein.range("_Kapazitaet_B").value = opt_cap_rounded
+    sheet_ein.range("_Kapazität_B").value = opt_cap_rounded
+    if str(app.calculation).lower().endswith("manual"):
+        app.calculate()
 
     params.kapazitaet_2 = opt_cap_rounded
-    if pd.isna(params.marge_2) or params.marge_2 < 0.0:
-        params.marge_2 = params.marge
     _write_simulation_to_sheet(sheet_bat, params, ts_data)
 
     elapsed = time.perf_counter() - start_time
-    annuity_yr = calculate_annuity_per_kwh(
-        params, round(8760.0 / params.timestep_hours)
-    )
+    steps_per_year = round(8760.0 / params.timestep_hours)
+    if invest_curve is not None:
+        inv_opt = 0.0
+        if opt_cap_rounded > 0.0:
+            raw_inv = sheet_ein.range("_InvBatB").value
+            if isinstance(raw_inv, (int, float)) and not pd.isna(raw_inv):
+                inv_opt = opt_cap_rounded * max(float(raw_inv), 0.0)
+        annuity_total_yr = calculate_annuity(inv_opt, params, steps_per_year)
+        annuity_info = f"Annuität: {annuity_total_yr:.0f} €/a"
+    else:
+        annuity_yr = calculate_annuity_per_kwh(params, steps_per_year)
+        annuity_info = f"Annuität: {annuity_yr:.1f} €/kWh/a"
+
     app.status_bar = (
         f"Sizing fertig ({elapsed:.2f} s): Optimale Kapazität = "
-        f"{opt_cap_rounded:.1f} kWh (Annuität: {annuity_yr:.1f} €/kWh/a)."
+        f"{opt_cap_rounded:.1f} kWh ({annuity_info})."
     )
 
 
