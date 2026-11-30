@@ -90,18 +90,18 @@ class SimulationParams:
             self.kapazitaet * self.to_dec(self.standby) * self.timestep_hours
         )
         self.ladeleistung_pv_kw = (
-            self.kapazitaet * self.to_dec(self.ladeleistung) / self.timestep_hours
+            self.kapazitaet * self.to_dec(self.ladeleistung) * self.timestep_hours
         )
         self.ladeleistung_netz_kw = min(
             self.ladeleistung_pv_kw,
-            self.netzanschluss_bezug / self.timestep_hours,
+            self.netzanschluss_bezug * self.timestep_hours,
         )
         self.entladeleistung_last_kw = (
-            self.kapazitaet * self.to_dec(self.entladeleistung) / self.timestep_hours
+            self.kapazitaet * self.to_dec(self.entladeleistung) * self.timestep_hours
         )
         self.entladeleistung_netz_kw = min(
             self.entladeleistung_last_kw,
-            self.netzanschluss_einspeisen / self.timestep_hours,
+            self.netzanschluss_einspeisen * self.timestep_hours,
         )
         self.ladestand_max_kwh = self.kapazitaet * self.to_dec(self.ladestand_max_proz)
         self.ladestand_min_kwh = self.kapazitaet * self.to_dec(self.ladestand_min_proz)
@@ -119,7 +119,8 @@ class SimulationParams:
 
         if self.ladeeff <= 0.0 or self.entladeeff <= 0.0 or self.wandlung <= 0.0:
             error_msg = (
-                "Lade-, Entlade- und Wandlungseffizienz müssen größer als 0 sein."
+                "Lade-, Entladeeffizienz und verbleibender Wandlungswirkungsgrad "
+                "müssen größer als 0 sein."
             )
             raise ValueError(error_msg)
 
@@ -191,6 +192,8 @@ class SimulationConfig:
     ladeleistung_netz_max: float
     entladeleistung_last_max: float
     entladeleistung_netz_max: float
+    netzanschluss_bezug_max: float
+    netzanschluss_einspeisen_max: float
     standby_kwh: float
     selbstentladung: float
     verl_laden_pv: float
@@ -218,6 +221,10 @@ def create_simulation_config(params: SimulationParams) -> SimulationConfig:
         ladeleistung_netz_max=params.ladeleistung_netz_kw,
         entladeleistung_last_max=params.entladeleistung_last_kw,
         entladeleistung_netz_max=params.entladeleistung_netz_kw,
+        netzanschluss_bezug_max=params.netzanschluss_bezug * params.timestep_hours,
+        netzanschluss_einspeisen_max=(
+            params.netzanschluss_einspeisen * params.timestep_hours
+        ),
         standby_kwh=params.standby_kwh,
         selbstentladung=params.selbstentladung,
         verl_laden_pv=verl_laden_pv,
@@ -445,8 +452,11 @@ def solve_window_highs(
         ub[i_soc_grid] = 0.0
     else:
         ub[i_pv2bat] = config.ladeleistung_pv_max
+        ub[i_emerg2bat] = config.ladeleistung_netz_max
         ub[i_batpv2load] = config.entladeleistung_last_max
-        ub[i_batpv2grid] = config.entladeleistung_netz_max
+        ub[i_batpv2grid] = np.where(
+            verguetung > 0.0, config.entladeleistung_netz_max, 0.0
+        )
         ub[i_soc_pv] = config.kapazitaet_max
         ub[i_soc_grid] = config.kapazitaet_max
 
@@ -464,7 +474,7 @@ def solve_window_highs(
     ub[i_stby_slack] = config.standby_kwh
 
     vg_pos = np.where(verguetung > 0.0, verguetung, 0.0)
-    ub[i_pv2grid] = np.where(verguetung > 0.0, inf, 0.0)
+    ub[i_pv2grid] = np.where(verguetung > 0.0, config.netzanschluss_einspeisen_max, 0.0)
 
     if use_milp:
         ub[i_b_charge] = 1.0
@@ -476,7 +486,7 @@ def solve_window_highs(
     cost[i_batgrid2grid] = (boersenpreis - m_pen) * 0.01
     cost[i_pv2load] = strompreis * 0.01
     cost[i_batpv2load] = (strompreis - m_pen) * 0.01
-    cost[i_batgrid2load] = (strompreis - m_pen) * 0.01
+    cost[i_batgrid2load] = (strompreis - config.netzentgelt - m_pen) * 0.01
     cost[i_grid2bat] = -(boersenpreis + m_pen) * 0.01
     cost[i_emerg2bat] = (
         -(np.maximum(boersenpreis, 0.0) + config.netzentgelt + 500.0) * 0.01
@@ -575,6 +585,16 @@ def solve_window_highs(
         max_dis_total,
     )
     add_block_rows([(i_pv2bat, 1.0), (i_grid2bat, 1.0)], -inf, max_chg_total)
+    add_block_rows(
+        [(i_pv2grid, 1.0), (i_batpv2grid, 1.0), (i_batgrid2grid, 1.0)],
+        -inf,
+        config.netzanschluss_einspeisen_max,
+    )
+    add_block_rows(
+        [(i_grid2load, 1.0), (i_grid2bat, 1.0), (i_emerg2bat, 1.0)],
+        -inf,
+        np.maximum(config.netzanschluss_bezug_max, bedarf_clean),
+    )
 
     # 4. MILP: Kein gleichzeitiges Laden & Entladen
     if use_milp and max_chg_total > 0.0 and max_dis_total > 0.0:
@@ -769,11 +789,11 @@ def solve_optimal_capacity_highs(
     r_soc_max = params.to_dec(params.ladestand_max_proz)
     r_soc_min = params.to_dec(params.ladestand_min_proz)
     r_stby = params.to_dec(params.standby) * params.timestep_hours
-    r_chg = params.to_dec(params.ladeleistung) / params.timestep_hours
-    r_dis = params.to_dec(params.entladeleistung) / params.timestep_hours
+    r_chg = params.to_dec(params.ladeleistung) * params.timestep_hours
+    r_dis = params.to_dec(params.entladeleistung) * params.timestep_hours
 
-    grid_bezug_max = params.netzanschluss_bezug / params.timestep_hours
-    grid_einsp_max = params.netzanschluss_einspeisen / params.timestep_hours
+    grid_bezug_max = params.netzanschluss_bezug * params.timestep_hours
+    grid_einsp_max = params.netzanschluss_einspeisen * params.timestep_hours
     k_max = max(params.max_kapazitaet, 1.0)
 
     charge_big_m = max(r_chg * k_max, 1.0)
@@ -814,7 +834,8 @@ def solve_optimal_capacity_highs(
 
     ub[i_cap] = k_max
     ub[i_b_charge] = 1.0
-    ub[i_batpv2grid] = grid_einsp_max
+    ub[i_emerg2bat] = grid_bezug_max
+    ub[i_batpv2grid] = np.where(verguetung > 0.0, grid_einsp_max, 0.0)
 
     if config.is_mispel:
         ub[i_grid2bat] = grid_bezug_max
@@ -825,15 +846,20 @@ def solve_optimal_capacity_highs(
         ub[i_batgrid2grid] = 0.0
 
     vg_pos = np.where(verguetung > 0.0, verguetung, 0.0)
-    ub[i_pv2grid] = np.where(verguetung > 0.0, inf, 0.0)
+    ub[i_pv2grid] = np.where(verguetung > 0.0, grid_einsp_max, 0.0)
 
-    m_pen = 0.5 * config.marge
+    sizing_marge = (
+        params.marge_2
+        if not pd.isna(params.marge_2) and params.marge_2 >= 0.0
+        else config.marge
+    )
+    m_pen = 0.5 * max(sizing_marge, 0.0)
     cost[i_pv2grid] = vg_pos * 0.01
     cost[i_batpv2grid] = (verguetung - m_pen) * 0.01
     cost[i_batgrid2grid] = (boersenpreis - m_pen) * 0.01
     cost[i_pv2load] = strompreis * 0.01
     cost[i_batpv2load] = (strompreis - m_pen) * 0.01
-    cost[i_batgrid2load] = (strompreis - m_pen) * 0.01
+    cost[i_batgrid2load] = (strompreis - config.netzentgelt - m_pen) * 0.01
     cost[i_grid2bat] = -(boersenpreis + m_pen) * 0.01
     cost[i_emerg2bat] = (
         -(np.maximum(boersenpreis, 0.0) + config.netzentgelt + 500.0) * 0.01
@@ -921,7 +947,16 @@ def solve_optimal_capacity_highs(
         0.0,
         cap_coeff=-r_dis,
     )
-    add_block_rows([(i_batpv2grid, 1.0), (i_batgrid2grid, 1.0)], -inf, grid_einsp_max)
+    add_block_rows(
+        [(i_pv2grid, 1.0), (i_batpv2grid, 1.0), (i_batgrid2grid, 1.0)],
+        -inf,
+        grid_einsp_max,
+    )
+    add_block_rows(
+        [(i_grid2load, 1.0), (i_grid2bat, 1.0), (i_emerg2bat, 1.0)],
+        -inf,
+        np.maximum(grid_bezug_max, bedarf_clean),
+    )
 
     # 4. Kein gleichzeitiges Laden & Entladen
     # (Big-M, Binärzwang in kritischen Preisstunden)
@@ -1219,8 +1254,10 @@ def simulate_core_highs(
         res[sl, ResultColumn.rev_bat_pv.index] = bpv2g * c_vg * 0.01
         res[sl, ResultColumn.rev_bat_grid.index] = bgr2g * c_bp * 0.01
         res[sl, ResultColumn.cost_bat_grid.index] = (
-            g2b - emerg
-        ) * c_bp * 0.01 + emerg * (c_bp + config.netzentgelt) * 0.01
+            (g2b - emerg) * c_bp * 0.01
+            + emerg * (c_bp + config.netzentgelt) * 0.01
+            + bgr2l * config.netzentgelt * 0.01
+        )
         res[sl, ResultColumn.pv_to_load.index] = pv2l
         res[sl, ResultColumn.bat_pv_to_load.index] = bpv2l
         res[sl, ResultColumn.bat_grid_to_load.index] = bgr2l
@@ -1352,7 +1389,7 @@ def _write_simulation_to_sheet(
     params: SimulationParams,
     ts_data: pd.DataFrame,
 ) -> None:
-    """Rechnet Szenario A (+ optional B) und schreibt die Ergebnisse ab Zelle __Sim."""
+    """Rechnet Szenario A (+ optional B), schreibt ab __Sim und setzt __Sim_."""
     app = sheet_bat.book.app
     target_cell = sheet_bat.range("__Sim")[0, 0]
 
@@ -1378,10 +1415,21 @@ def _write_simulation_to_sheet(
     app.screen_updating = False
     try:
         n_rows = len(result_df) + 1
-        sheet_bat.range(target_cell, target_cell.offset(n_rows, 46)).clear_contents()
+        n_cols = result_df.shape[1]
+
+        with contextlib.suppress(Exception):
+            sheet_bat.range("__Sim_").clear_contents()
+        sheet_bat.range(
+            target_cell, target_cell.offset(n_rows, max(46, n_cols - 1))
+        ).clear_contents()
 
         clean_df = result_df.astype(object).where(pd.notna(result_df), None)
         target_cell.options(index=False, header=True).value = clean_df
+
+        result_range = sheet_bat.range(
+            target_cell, target_cell.offset(n_rows - 1, n_cols - 1)
+        )
+        result_range.name = "__Sim_"
     finally:
         app.screen_updating = True
 
@@ -1444,7 +1492,8 @@ def run_capacity_optimization() -> None:
         sheet_ein.range("_Kapazitaet_B").value = opt_cap_rounded
 
     params.kapazitaet_2 = opt_cap_rounded
-    params.marge_2 = 0.0
+    if pd.isna(params.marge_2) or params.marge_2 < 0.0:
+        params.marge_2 = params.marge
     _write_simulation_to_sheet(sheet_bat, params, ts_data)
 
     elapsed = time.perf_counter() - start_time
