@@ -1,8 +1,11 @@
 """xlwings Desktop (Button-Makro) + HiGHS LP/MILP Batteriesimulation inkl. Sizing."""
 
 import contextlib
+import json
+import subprocess
+import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import MISSING, dataclass, fields
 from typing import Any, cast
@@ -12,6 +15,14 @@ import numpy as np
 import pandas as pd
 import xlwings as xw
 from scipy import sparse
+
+try:
+    import tkinter as tk
+    from tkinter import messagebox
+
+    _TK_AVAILABLE = True
+except Exception:  # noqa: BLE001
+    _TK_AVAILABLE = False
 
 ANNUITY_ZERO_RATE_THRESHOLD = 1e-6
 DAY_AHEAD_ANNOUNCEMENT_HOUR = 13
@@ -1281,6 +1292,7 @@ def simulate_core_highs(
     rolling_horizon: bool = True,
     use_milp: bool = True,
     return_array_only: bool = False,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> np.ndarray | pd.DataFrame:
     """Führt die Batteriesimulation mit HiGHS (Rolling Horizon oder global) aus."""
     pv_dc, pv_ac, wr_eff, boersenpreis, verguetung, strombedarf, strompreis = (
@@ -1373,6 +1385,8 @@ def simulate_core_highs(
             use_milp=use_milp,
         )
         write_slice(0, n, sol, soc_pv, soc_grid)
+        if progress_callback is not None:
+            progress_callback(n, n)
     else:
         t = 0
         while t < n:
@@ -1407,6 +1421,8 @@ def simulate_core_highs(
             soc_pv = float(sol["soc_pv"][commit - 1])
             soc_grid = float(sol["soc_grid"][commit - 1])
             t += commit
+            if progress_callback is not None:
+                progress_callback(t, n)
 
     if return_array_only:
         return res
@@ -1421,6 +1437,7 @@ def append_capacity_scenario_b(
     *,
     rolling_horizon: bool = True,
     use_milp: bool = True,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> pd.DataFrame:
     """Führt Kapazitätsszenario B aus und hängt dessen Ergebnisspalten rechts an."""
     scenario_params = copy(params)
@@ -1434,6 +1451,7 @@ def append_capacity_scenario_b(
             rolling_horizon=rolling_horizon,
             use_milp=use_milp,
             return_array_only=True,
+            progress_callback=progress_callback,
         ),
     )
 
@@ -1470,25 +1488,297 @@ def append_capacity_scenario_b(
 
 
 # =====================================================================
-# 5. BUTTON-MAKROS FÜR EXCEL (__Sim & KAPAZITÄTSOPTIMIERUNG)
+# 5. FORTSCHRITTSANZEIGE & BUTTON-MAKROS FÜR EXCEL (__Sim & SIZING)
 # =====================================================================
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    """Formatiert eine Zeitdauer als 'M:SS min'."""
+    total_s = int(seconds)
+    m, s = divmod(total_s, 60)
+    return f"{m}:{s:02d} min"
+
+
+_PROGRESS_UI_SCRIPT = """
+import contextlib
+import json
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk
+
+title = sys.argv[1] if len(sys.argv) > 1 else "Berechnung"
+initial_msg = sys.argv[2] if len(sys.argv) > 2 else "Berechnung läuft..."
+start_time = time.perf_counter()
+
+root = tk.Tk()
+root.title(title)
+root.resizable(False, False)
+root.attributes("-topmost", True)
+root.protocol("WM_DELETE_WINDOW", lambda: None)
+
+w, h = 430, 145
+sx = root.winfo_screenwidth()
+sy = root.winfo_screenheight()
+root.geometry(f"{w}x{h}+{max(0, (sx - w) // 2)}+{max(0, (sy - h) // 2)}")
+
+frame = ttk.Frame(root, padding=16)
+frame.pack(fill=tk.BOTH, expand=True)
+
+msg_var = tk.StringVar(value=initial_msg)
+pct_var = tk.StringVar(value="0 %")
+time_var = tk.StringVar(value="Verstrichene Zeit: 0:00 min")
+
+def fmt_elapsed(seconds):
+    total_s = int(seconds)
+    m, s = divmod(total_s, 60)
+    return f"{m}:{s:02d} min"
+
+
+ttk.Label(frame, textvariable=msg_var, wraplength=390).pack(anchor=tk.W, pady=(0, 8))
+bar = ttk.Progressbar(frame, mode="determinate", maximum=100.0, length=395)
+bar.pack(fill=tk.X, pady=(0, 8))
+
+footer = ttk.Frame(frame)
+footer.pack(fill=tk.X)
+ttk.Label(footer, textvariable=pct_var).pack(side=tk.LEFT)
+ttk.Label(footer, textvariable=time_var).pack(side=tk.RIGHT)
+
+q: queue.Queue[dict] = queue.Queue()
+
+def read_stdin() -> None:
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            with contextlib.suppress(Exception):
+                q.put(json.loads(line))
+    finally:
+        q.put({"cmd": "close"})
+
+threading.Thread(target=read_stdin, daemon=True).start()
+is_indeterminate = False
+
+def poll() -> None:
+    global is_indeterminate
+    should_close = False
+    while True:
+        try:
+            item = q.get_nowait()
+        except queue.Empty:
+            break
+        cmd = item.get("cmd")
+        if cmd == "close":
+            should_close = True
+            break
+        if cmd == "update":
+            pct = float(item.get("pct", 0.0))
+            msg = item.get("msg")
+            if is_indeterminate:
+                bar.stop()
+                bar.configure(mode="determinate", maximum=100.0)
+                is_indeterminate = False
+            bar["value"] = pct
+            pct_var.set(f"{pct:.0f} %")
+            if msg is not None:
+                msg_var.set(msg)
+        elif cmd == "indeterminate":
+            if not is_indeterminate:
+                bar.configure(mode="indeterminate")
+                bar.start(12)
+                is_indeterminate = True
+            pct_var.set("...")
+            msg = item.get("msg")
+            if msg is not None:
+                msg_var.set(msg)
+
+    if should_close:
+        if is_indeterminate:
+            bar.stop()
+        root.quit()
+        return
+
+    elapsed = time.perf_counter() - start_time
+    time_var.set(f"Verstrichene Zeit: {fmt_elapsed(elapsed)}")
+    root.after(80, poll)
+
+root.after(50, poll)
+try:
+    root.mainloop()
+finally:
+    with contextlib.suppress(Exception):
+        root.destroy()
+"""
+
+
+class ProgressWindow:
+    """Nicht-blockierendes Tkinter-Fortschrittsfenster in einem eigenen Subprozess.
+
+    Da Tkinter im Hauptthread des Subprozesses läuft, bleiben Excel/xlwings und
+    HiGHS im Hauptprozess ungestört und es treten keine Tcl/Tk-Threadfehler auf.
+    """
+
+    def __init__(
+        self, title: str, initial_message: str = "Berechnung läuft..."
+    ) -> None:
+        self._title = title
+        self._initial_message = initial_message
+        self._last_update = 0.0
+        self._last_message = initial_message
+        self._proc: subprocess.Popen[str] | None = None
+
+    def __enter__(self) -> "ProgressWindow":
+        if not _TK_AVAILABLE:
+            return self
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    _PROGRESS_UI_SCRIPT,
+                    self._title,
+                    self._initial_message,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                creationflags=creationflags,
+            )
+        except Exception:  # noqa: BLE001
+            self._proc = None
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            return
+        if self._proc.poll() is not None:
+            self._proc = None
+            return
+        try:
+            self._proc.stdin.write(json.dumps(payload) + "\n")
+            self._proc.stdin.flush()
+        except Exception:  # noqa: BLE001
+            self._proc = None
+
+    def update(self, percent: float, message: str | None = None) -> None:
+        """Aktualisiert Fortschritt (0..100) und optional die Statusmeldung."""
+        if self._proc is None:
+            return
+        now = time.perf_counter()
+        msg_changed = message is not None and message != self._last_message
+        if not msg_changed and percent < 100.0 and (now - self._last_update) < 0.04:
+            return
+        self._last_update = now
+        if message is not None:
+            self._last_message = message
+        self._send(
+            {
+                "cmd": "update",
+                "pct": max(0.0, min(100.0, float(percent))),
+                "msg": message,
+            }
+        )
+
+    def set_indeterminate(self, message: str) -> None:
+        """Schaltet den Balken auf Lauflicht-Modus (z. B. während HiGHS-MILP)."""
+        if self._proc is None:
+            return
+        self._last_message = message
+        self._send({"cmd": "indeterminate", "msg": message})
+
+    def close(self) -> None:
+        """Schließt das Fortschrittsfenster sauber."""
+        proc = self._proc
+        if proc is None:
+            return
+        self._proc = None
+        with contextlib.suppress(Exception):
+            if proc.stdin is not None:
+                proc.stdin.write(json.dumps({"cmd": "close"}) + "\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            with contextlib.suppress(Exception):
+                proc.kill()
+
+
+def show_completion_dialog(title: str, message: str) -> None:
+    """Zeigt ein modales Abschlussfenster mit der verstrichenen Zeit an."""
+    if not _TK_AVAILABLE:
+        return
+    try:
+        root = tk.Tk()
+    except Exception:  # noqa: BLE001
+        return
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        messagebox.showinfo(title, message, parent=root)
+    finally:
+        with contextlib.suppress(Exception):
+            root.destroy()
 
 
 def _write_simulation_to_sheet(
     sheet_bat: xw.Sheet,
     params: SimulationParams,
     ts_data: pd.DataFrame,
+    *,
+    progress: ProgressWindow | None = None,
+    progress_start: float = 0.0,
+    progress_end: float = 100.0,
 ) -> None:
     """Rechnet Szenario A (+ optional B), schreibt ab __Sim und setzt __Sim_."""
     app = sheet_bat.book.app
     target_cell = sheet_bat.range("__Sim")[0, 0]
 
+    span = progress_end - progress_start
+    has_scen_b = params.kapazitaet_2 > 0
+    scen_a_share = 0.45 if has_scen_b else 0.90
+
+    def _on_scen_a(done: int, total: int) -> None:
+        if progress is not None and total > 0:
+            frac = done / total
+            pct = progress_start + span * scen_a_share * frac
+            progress.update(pct, f"Szenario A wird berechnet ({frac * 100:.0f} %)...")
+
+    def _on_scen_b(done: int, total: int) -> None:
+        if progress is not None and total > 0:
+            frac = done / total
+            pct = progress_start + span * (scen_a_share + 0.45 * frac)
+            progress.update(pct, f"Szenario B wird berechnet ({frac * 100:.0f} %)...")
+
+    if progress is not None:
+        progress.update(progress_start, "Szenario A wird berechnet (0 %)...")
+
     result_df = cast(
         "pd.DataFrame",
-        simulate_core_highs(params, ts_data, rolling_horizon=True, use_milp=True),
+        simulate_core_highs(
+            params,
+            ts_data,
+            rolling_horizon=True,
+            use_milp=True,
+            progress_callback=_on_scen_a,
+        ),
     )
 
-    if params.kapazitaet_2 > 0:
+    if has_scen_b:
+        if progress is not None:
+            progress.update(
+                progress_start + span * scen_a_share,
+                "Szenario B wird berechnet (0 %)...",
+            )
         result_df = append_capacity_scenario_b(
             result_df,
             params,
@@ -1496,6 +1786,13 @@ def _write_simulation_to_sheet(
             params.kapazitaet_2,
             rolling_horizon=True,
             use_milp=True,
+            progress_callback=_on_scen_b,
+        )
+
+    if progress is not None:
+        progress.update(
+            progress_start + span * 0.92,
+            "Ergebnisse werden nach Excel geschrieben...",
         )
 
     app.screen_updating = False
@@ -1519,6 +1816,9 @@ def _write_simulation_to_sheet(
     finally:
         app.screen_updating = True
 
+    if progress is not None:
+        progress.update(progress_end, "Abgeschlossen.")
+
 
 def run_simulation() -> None:
     """Excel-Button 1: Führt die Rolling-Horizon-Simulation aus
@@ -1529,27 +1829,49 @@ def run_simulation() -> None:
     app = book.app
     sheet_bat = book.sheets["Batterie-Simulation"]
 
-    app.status_bar = "Batteriesimulation (HiGHS) läuft..."
-    df_parameter: pd.DataFrame = (
-        sheet_bat.range("__Parameter")
-        .options(pd.DataFrame, index=False, header=False)
-        .value
-    )
-    df_daten: pd.DataFrame = (
-        sheet_bat.range("__Daten").options(pd.DataFrame, index=False, header=True).value
-    )
+    app.status_bar = "Batteriesimulation läuft..."
+    with ProgressWindow(
+        "Batteriesimulation", "Daten werden aus Excel geladen..."
+    ) as progress:
+        df_parameter: pd.DataFrame = (
+            sheet_bat.range("__Parameter")
+            .options(pd.DataFrame, index=False, header=False)
+            .value
+        )
+        df_daten: pd.DataFrame = (
+            sheet_bat.range("__Daten")
+            .options(pd.DataFrame, index=False, header=True)
+            .value
+        )
 
-    ts_data = prepare_timeseries_data(df_daten)
-    params = simulation_params_from_dataframe(df_parameter)
+        progress.update(3.0, "Zeitreihen und Parameter werden vorbereitet...")
+        ts_data = prepare_timeseries_data(df_daten)
+        params = simulation_params_from_dataframe(df_parameter)
 
-    _write_simulation_to_sheet(sheet_bat, params, ts_data)
+        _write_simulation_to_sheet(
+            sheet_bat,
+            params,
+            ts_data,
+            progress=progress,
+            progress_start=5.0,
+            progress_end=100.0,
+        )
 
     elapsed = time.perf_counter() - start_time
-    app.status_bar = f"HiGHS-Simulation fertig in {elapsed:.2f} s."
+    app.status_bar = f"Simulation fertig in {_fmt_elapsed(elapsed)}."
+    show_completion_dialog(
+        "Batteriesimulation abgeschlossen",
+        f"Die Batteriesimulation wurde erfolgreich abgeschlossen.\n\n"
+        f"Benötigte Zeit: {_fmt_elapsed(elapsed)}",
+    )
 
 
 def sample_investment_curve_from_excel(
-    book: xw.Book, max_capacity: float, n_points: int = 21
+    book: xw.Book,
+    max_capacity: float,
+    n_points: int = 21,
+    *,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> list[tuple[float, float]] | None:
     """Wertet die Excel-Formel in ``_InvBatB`` (€/kWh) auf Blatt ``Eingabe`` über
     ``n_points`` Stützstellen von 0 bis ``max_capacity`` aus und rechnet sie
@@ -1573,10 +1895,11 @@ def sample_investment_curve_from_excel(
     orig_cap = cap_range.value
     orig_screen_updating = app.screen_updating
     curve: list[tuple[float, float]] = [(0.0, 0.0)]
+    total_points = len(cap_grid) - 1
 
     app.screen_updating = False
     try:
-        for cap_val in cap_grid[1:]:
+        for idx, cap_val in enumerate(cap_grid[1:], start=1):
             c = round(float(cap_val), 3)
             cap_range.value = c
             if str(app.calculation).lower().endswith("manual"):
@@ -1588,6 +1911,8 @@ def sample_investment_curve_from_excel(
                 )
                 raise ValueError(err_msg)
             curve.append((c, c * max(float(inv_val), 0.0)))
+            if progress_callback is not None:
+                progress_callback(idx, total_points)
     finally:
         with contextlib.suppress(Exception):
             cap_range.value = orig_cap
@@ -1608,49 +1933,68 @@ def run_capacity_optimization() -> None:
     sheet_bat = book.sheets["Batterie-Simulation"]
     sheet_ein = book.sheets["Eingabe"]
 
-    app.status_bar = "Optimale Batteriekapazität wird mit HiGHS berechnet..."
-    df_parameter: pd.DataFrame = (
-        sheet_bat.range("__Parameter")
-        .options(pd.DataFrame, index=False, header=False)
-        .value
-    )
-    df_daten: pd.DataFrame = (
-        sheet_bat.range("__Daten").options(pd.DataFrame, index=False, header=True).value
-    )
+    app.status_bar = "Optimale Batteriekapazität wird berechnet..."
+    with ProgressWindow(
+        "Kapazitätsoptimierung", "Daten werden aus Excel geladen..."
+    ) as progress:
+        df_parameter: pd.DataFrame = (
+            sheet_bat.range("__Parameter")
+            .options(pd.DataFrame, index=False, header=False)
+            .value
+        )
+        df_daten: pd.DataFrame = (
+            sheet_bat.range("__Daten")
+            .options(pd.DataFrame, index=False, header=True)
+            .value
+        )
 
-    ts_data = prepare_timeseries_data(df_daten)
-    params = simulation_params_from_dataframe(df_parameter)
-    invest_curve = sample_investment_curve_from_excel(book, params.max_kapazitaet)
+        progress.update(3.0, "Zeitreihen und Parameter werden vorbereitet...")
+        ts_data = prepare_timeseries_data(df_daten)
+        params = simulation_params_from_dataframe(df_parameter)
 
-    opt_cap, _ = solve_optimal_capacity_highs(
-        params, ts_data, invest_curve=invest_curve
-    )
-    opt_cap_rounded = round(opt_cap, 1)
+        def _on_curve_point(done: int, total: int) -> None:
+            if total > 0:
+                pct = 5.0 + 15.0 * (done / total)
+                progress.update(
+                    pct, f"Investitionskurve wird ermittelt ({done}/{total})..."
+                )
 
-    sheet_ein.range("_Kapazität_B").value = opt_cap_rounded
-    if str(app.calculation).lower().endswith("manual"):
-        app.calculate()
+        progress.update(5.0, "Investitionskurve wird aus Excel ermittelt...")
+        invest_curve = sample_investment_curve_from_excel(
+            book, params.max_kapazitaet, progress_callback=_on_curve_point
+        )
 
-    params.kapazitaet_2 = opt_cap_rounded
-    _write_simulation_to_sheet(sheet_bat, params, ts_data)
+        progress.set_indeterminate("Optimale Batteriekapazität wird berechnet...")
+        opt_cap, _ = solve_optimal_capacity_highs(
+            params, ts_data, invest_curve=invest_curve
+        )
+        opt_cap_rounded = round(opt_cap, 1)
+
+        progress.update(50.0, "Optimale Kapazität wird in Excel eingetragen...")
+        sheet_ein.range("_Kapazität_B").value = opt_cap_rounded
+        if str(app.calculation).lower().endswith("manual"):
+            app.calculate()
+
+        params.kapazitaet_2 = opt_cap_rounded
+        _write_simulation_to_sheet(
+            sheet_bat,
+            params,
+            ts_data,
+            progress=progress,
+            progress_start=50.0,
+            progress_end=100.0,
+        )
 
     elapsed = time.perf_counter() - start_time
-    steps_per_year = round(8760.0 / params.timestep_hours)
-    if invest_curve is not None:
-        inv_opt = 0.0
-        if opt_cap_rounded > 0.0:
-            raw_inv = sheet_ein.range("_InvBatB").value
-            if isinstance(raw_inv, (int, float)) and not pd.isna(raw_inv):
-                inv_opt = opt_cap_rounded * max(float(raw_inv), 0.0)
-        annuity_total_yr = calculate_annuity(inv_opt, params, steps_per_year)
-        annuity_info = f"Annuität: {annuity_total_yr:.0f} €/a"
-    else:
-        annuity_yr = calculate_annuity_per_kwh(params, steps_per_year)
-        annuity_info = f"Annuität: {annuity_yr:.1f} €/kWh/a"
-
     app.status_bar = (
-        f"Sizing fertig ({elapsed:.2f} s): Optimale Kapazität = "
-        f"{opt_cap_rounded:.1f} kWh ({annuity_info})."
+        f"Sizing fertig ({_fmt_elapsed(elapsed)}): Optimale Kapazität = "
+        f"{opt_cap_rounded:.1f} kWh."
+    )
+    show_completion_dialog(
+        "Kapazitätsoptimierung abgeschlossen",
+        f"Die Kapazitätsoptimierung wurde erfolgreich abgeschlossen.\n\n"
+        f"Optimale Kapazität: {opt_cap_rounded:.1f} kWh\n"
+        f"Benötigte Zeit: {_fmt_elapsed(elapsed)}",
     )
 
 
